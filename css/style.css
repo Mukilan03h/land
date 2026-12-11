@@ -367,3 +367,7 @@ svg { width: 1em; height: 1em; fill: currentColor; flex: none; }
 .pp-actions [data-act="street"][aria-pressed="true"] { background: var(--sage); border-color: var(--green-2); color: var(--green); }
 .is-street .pin:not(.is-selected) { opacity: 0; pointer-events: none; }
 .map-toolbar, .plot-panel, .compass { color: var(--ink); }
+.pt-badge { position: absolute; left: 76px; bottom: 26px; z-index: 6; margin: 0; padding: 7px 12px; border-radius: 999px; background: rgba(255,255,255,.85); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); font-size: 12px; font-weight: 600; color: var(--ink-2); box-shadow: 0 6px 18px -8px rgba(0,0,0,.3); }
+.pt-badge::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--gold); margin-right: 8px; vertical-align: 1px; }
+.map-toolbar button[data-act="pt"][aria-pressed="true"] { background: linear-gradient(135deg, #1f5a37, #123d26); }
+@media (max-width: 760px) { .pt-badge { left: 12px; bottom: auto; top: 112px; } .map-toolbar button span { display: none; } }

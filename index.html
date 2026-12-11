@@ -16,7 +16,13 @@
   <link rel="preload" as="image" href="assets/video/site-tour-poster.jpg">
   <link rel="stylesheet" href="css/style.css">
   <script type="importmap">
-    { "imports": { "three": "./vendor/three/three.module.min.js", "three/addons/": "./vendor/three/addons/" } }
+    { "imports": {
+      "three": "./vendor/three/three.module.js",
+      "three/addons/": "./vendor/three/addons/",
+      "three/examples/jsm/": "./vendor/three/addons/",
+      "three-mesh-bvh": "./vendor/three-mesh-bvh/index.module.js",
+      "three-gpu-pathtracer": "./vendor/three-gpu-pathtracer/index.module.js"
+    } }
   </script>
 </head>
 <body>
@@ -118,9 +124,11 @@
             <button data-act="reset" title="Overview"><svg viewBox="0 0 24 24"><path d="M3 12l9-8 9 8M5 10v10h14V10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Overview</span></button>
             <button data-act="top" title="Top view"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4v16M4 12h16" stroke="currentColor" stroke-width="1.4"/></svg><span>Plan</span></button>
             <button data-act="all" aria-pressed="false" title="Show homes on every plot"><svg viewBox="0 0 24 24"><path d="M3 11l5-4 5 4v8H3zM13 11l4-3 4 3v8h-8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>All homes</span></button>
+            <button data-act="pt" aria-pressed="false" title="Ray-trace the view to render quality when the camera rests"><svg viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z" fill="currentColor"/></svg><span>Photoreal</span></button>
             <button data-act="dusk" aria-pressed="false" title="Day / dusk"><svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Dusk</span></button>
           </div>
           <div class="compass" aria-hidden="true"><span>N</span></div>
+          <p class="pt-badge" hidden></p>
           <p class="map-hint">Drag to orbit · Scroll or pinch to zoom · Tap a plot</p>
 
           <aside class="plot-panel" aria-live="polite">

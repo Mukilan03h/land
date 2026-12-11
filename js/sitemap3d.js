@@ -1,11 +1,15 @@
 // Realistic interactive 3D site map for Aadhithya Elite Farm House.
+// Two renderers share one scene: a fast raster view while you move, and a progressive
+// GPU path tracer (three-gpu-pathtracer) that refines the frame to render quality
+// whenever the camera comes to rest.
 // Image-based lighting from a real HDRI sky, CC0 scanned PBR textures (Poly Haven),
 // photo-scanned trees baked into billboard impostors, architectural houses with
 // framed glazing, and screen-space ambient occlusion.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
-import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
+import { WebGLPathTracer } from 'three-gpu-pathtracer';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
@@ -104,18 +108,25 @@ function boxUV(geo, scale = 1) {
 /* ================================================================ textures */
 const texLoader = new THREE.TextureLoader();
 const texCache = new Map();
+const texClones = new WeakMap();
 function tex(name, { srgb = false, repeat = 1, rot = 0 } = {}) {
   const key = `${name}|${repeat}|${rot}`;
   if (texCache.has(key)) return texCache.get(key);
   let base = texCache.get(name);
-  if (!base) { base = texLoader.load(A + 'tex/' + name); texCache.set(name, base); }
+  if (!base) {
+    const clones = [];
+    base = texLoader.load(A + 'tex/' + name, () => { for (const c of clones) c.needsUpdate = true; });
+    texClones.set(base, clones);
+    texCache.set(name, base);
+  }
   const t = base.clone();
+  if (!base.image) { t.version = 0; texClones.get(base).push(t); } // clone() flags an upload; wait for the image
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(repeat, repeat);
   t.rotation = rot;
   t.anisotropy = 8;
   if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-  t.needsUpdate = true;
+  if (base.image) t.needsUpdate = true;
   texCache.set(key, t);
   return t;
 }
@@ -203,6 +214,7 @@ function treeForest(scene, items) { // items: [{x,y,z,h,variant,tint}]
       im.frustumCulled = false;
       im.userData.noAO = true;
       im.userData.bb = k;
+      im.userData.variant = v;
       scene.add(im);
       billboardMeshes.push(im);
     }
@@ -305,7 +317,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   wrap.appendChild(renderer.domElement);
   const labelRenderer = new CSS2DRenderer();
   labelRenderer.domElement.className = 'map-labels';
@@ -318,21 +330,22 @@ export async function initSiteMap(root, { onEnquire } = {}) {
 
   /* ---------------- sky & light (real HDRI) */
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const rgbe = new RGBELoader();
+  const rgbe = new HDRLoader();
   const [envDayHdr, skyDay] = await Promise.all([rgbe.loadAsync(A + 'sky/env_day.hdr'), texLoader.loadAsync(A + 'sky/sky_day.jpg')]);
+  envDayHdr.mapping = THREE.EquirectangularReflectionMapping;
   const envDay = pmrem.fromEquirectangular(envDayHdr).texture;
   skyDay.mapping = THREE.EquirectangularReflectionMapping; skyDay.colorSpace = THREE.SRGBColorSpace;
   scene.environment = envDay;
-  scene.environmentIntensity = 0.85;
+  scene.environmentIntensity = 1.0;
   scene.background = skyDay;
-  scene.backgroundIntensity = 1.25;
-  scene.backgroundRotation.y = scene.environmentRotation.y = 0.6;
+  scene.backgroundIntensity = 1.15;
   const fogDay = new THREE.Color('#c3cfdc');
   scene.fog = new THREE.Fog(fogDay.clone(), 260, 1500);
-  let envDusk = null, skyDusk = null;
+  let envDusk = null, skyDusk = null, envDuskHdr = null;
 
-  const sun = new THREE.DirectionalLight('#fff1d8', 3.2);
-  sun.position.set(-110, 150, 90);
+  // the sun's position in the HDRI (measured offline): 48° up, towards the south-east
+  const SUN_DIR = new THREE.Vector3(0.553, 0.743, 0.377).normalize();
+  const sun = new THREE.DirectionalLight('#fff3df', 3.4);
   sun.castShadow = true;
   const SM = isMobile ? 2048 : 4096;
   sun.shadow.mapSize.set(SM, SM);
@@ -340,53 +353,53 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   scene.add(sun, sun.target);
   const setShadowArea = (cx, cz, half) => {
     sun.target.position.set(cx, 0, cz);
-    sun.position.set(cx - 110, 150, cz + 90);
+    sun.position.set(cx, 0, cz).addScaledVector(SUN_DIR, 220);
     Object.assign(sun.shadow.camera, { left: -half, right: half, top: half, bottom: -half, near: 20, far: 450 });
     sun.shadow.camera.updateProjectionMatrix();
   };
-  const hemi = new THREE.HemisphereLight('#dfeaff', '#6d6a48', 0.25);
+  const hemi = new THREE.HemisphereLight('#dfeaff', '#6d6a48', 0.15);
   scene.add(hemi);
 
   /* ---------------- materials */
   const M = {
-    grass: antiTile(pbr('grass_aerial', { repeat: 1 / 9, roughness: 1, color: '#d9e3b8' })),
-    farm: antiTile(pbr('farm', { repeat: 1 / 6, roughness: 1, color: '#e4c3a4' }), 0.09, 0.4),
-    soil: antiTile(pbr('soil', { repeat: 1 / 4.5, roughness: 1, normal: 1.2, color: '#ffe2cf' }), 0.13, 0.45),
-    asphalt: antiTile(pbr('asphalt', { repeat: 1 / 5, roughness: 0.95, color: '#8b8b8b' }), 0.11, 0.35),
-    lawn: pbr('lawn', { repeat: 1 / 2.2, roughness: 1, color: '#c9dca5' }),
-    parkLawn: antiTile(pbr('lawn', { repeat: 1 / 2.5, roughness: 1, color: '#c3d99e' }), 0.1, 0.4),
-    plaster: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.92, color: '#f7f5f0', normal: 0.6 }),
-    plasterWarm: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.92, color: '#efe3cd', normal: 0.6 }),
-    plasterGrey: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.9, color: '#b9b6ae', normal: 0.6 }),
-    wall: pbr('plaster', { repeat: 1 / 3, roughness: 0.95, color: '#eceae2', normal: 0.9 }),
-    wood: pbr('wood', { repeat: 1 / 1.6, roughness: 0.6, color: '#d9a77a', rot: Math.PI / 2 }),
-    deck: pbr('wood', { repeat: 1 / 1.6, roughness: 0.7, color: '#c99a6c' }),
-    stone: pbr('stone', { repeat: 1 / 1.4, roughness: 0.85, color: '#d6cfc4' }),
-    pavers: pbr('pavers', { repeat: 1 / 1.6, roughness: 0.9, color: '#e4ded3' }),
-    roof: pbr('roof', { repeat: 1 / 1.8, roughness: 0.7, color: '#d07a5a' }),
+    grass: antiTile(pbr('grass_aerial', { repeat: 1 / 7, roughness: 1 })),
+    farm: antiTile(pbr('farm', { repeat: 1 / 6, roughness: 1 }), 0.09, 0.4),
+    soil: antiTile(pbr('soil', { repeat: 1 / 4.5, roughness: 1, normal: 1.2 }), 0.13, 0.45),
+    asphalt: antiTile(pbr('asphalt', { repeat: 1 / 5, roughness: 0.9 }), 0.11, 0.35),
+    lawn: pbr('lawn', { repeat: 1 / 2.2, roughness: 1 }),
+    parkLawn: antiTile(pbr('lawn', { repeat: 1 / 2.5, roughness: 1, color: '#e4efd6' }), 0.1, 0.4),
+    plaster: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.9, normal: 0.5 }),
+    plasterWarm: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.9, color: '#f4e6cf', normal: 0.5 }),
+    plasterGrey: pbr('plaster', { repeat: 1 / 2.5, roughness: 0.9, color: '#8e8c86', normal: 0.5 }),
+    wall: pbr('plaster', { repeat: 1 / 3, roughness: 0.95, color: '#ecebe6', normal: 0.9 }),
+    wood: pbr('wood', { repeat: 1 / 1.6, roughness: 0.55, rot: Math.PI / 2 }),
+    deck: pbr('wood', { repeat: 1 / 1.6, roughness: 0.7, color: '#d8c0a6' }),
+    stone: pbr('stone', { repeat: 1 / 1.4, roughness: 0.85 }),
+    pavers: pbr('pavers', { repeat: 1 / 1.6, roughness: 0.9 }),
+    roof: pbr('roof', { repeat: 1 / 1.8, roughness: 0.7 }),
     kerb: new THREE.MeshStandardMaterial({ color: '#c9c6be', roughness: 0.85 }),
     kerbPaint: new THREE.MeshStandardMaterial({ color: '#2d2d2d', roughness: 0.8 }),
     line: new THREE.MeshStandardMaterial({ color: '#f2f0ea', roughness: 0.7 }),
-    lime: new THREE.MeshBasicMaterial({ color: '#f4f1e6', transparent: true, opacity: 0.85 }),
+    lime: new THREE.MeshStandardMaterial({ color: '#efece4', roughness: 1 }),
     frame: new THREE.MeshStandardMaterial({ color: '#2a2b2e', roughness: 0.38, metalness: 0.65 }),
     steel: new THREE.MeshStandardMaterial({ color: '#3a3b3f', roughness: 0.45, metalness: 0.6 }),
     coping: new THREE.MeshStandardMaterial({ color: '#d8d6d0', roughness: 0.8 }),
     fascia: new THREE.MeshStandardMaterial({ color: '#3b3a3a', roughness: 0.6 }),
-    glass: new THREE.MeshPhysicalMaterial({ color: '#7d8f98', roughness: 0.03, metalness: 0.0, reflectivity: 0.6, envMapIntensity: 1.6, emissive: '#ffd49a', emissiveIntensity: 0 }),
+    glass: new THREE.MeshPhysicalMaterial({ color: '#3d4f58', roughness: 0.02, metalness: 0.0, ior: 1.5, envMapIntensity: 1.4, emissive: '#ffd49a', emissiveIntensity: 0 }),
     rail: new THREE.MeshPhysicalMaterial({ color: '#d8ecf2', roughness: 0.04, transparent: true, opacity: 0.32, envMapIntensity: 1.4 }),
     water: new THREE.MeshPhysicalMaterial({ color: '#3ab0cf', roughness: 0.02, transparent: true, opacity: 0.88, envMapIntensity: 1.4, clearcoat: 1, emissive: '#1a9fd0', emissiveIntensity: 0.08 }),
     poolTile: new THREE.MeshStandardMaterial({ color: '#8fd3e6', roughness: 0.4 }),
     lampHead: new THREE.MeshStandardMaterial({ color: '#f5f1e8', roughness: 0.4, emissive: '#ffcf86', emissiveIntensity: 0 }),
     concretePole: new THREE.MeshStandardMaterial({ color: '#bdb9b0', roughness: 0.9 }),
     gateRed: new THREE.MeshStandardMaterial({ color: '#a6402a', roughness: 0.6 }),
-    gateWood: pbr('wood', { repeat: 1 / 1.2, roughness: 0.55, color: '#c08a5a' }),
+    gateWood: pbr('wood', { repeat: 1 / 1.2, roughness: 0.55, color: '#e0b48a' }),
   };
 
   /* ---------------- ground & surroundings */
   const boundaryPlots = PLOTS.flatMap((p) => p.pts.map(toXZ));
   const bb = new THREE.Box2().setFromPoints([...boundaryPlots, ...SITE.wall.map(toXZ)].map((p) => new THREE.Vector2(p[0], p[1])));
   const siteCenter = bb.getCenter(new THREE.Vector2());
-  const groundGeo = new THREE.CircleGeometry(2600, 64).rotateX(-Math.PI / 2);
+  const groundGeo = new THREE.CircleGeometry(9000, 96).rotateX(-Math.PI / 2);
   { const gp = groundGeo.attributes.position, gu = groundGeo.attributes.uv; for (let i = 0; i < gp.count; i++) gu.setXY(i, gp.getX(i), -gp.getZ(i)); }
   const ground = new THREE.Mesh(groundGeo, M.grass);
   ground.receiveShadow = true;
@@ -735,6 +748,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
       const v = makeTreeVariant(rand() < 0.5 ? 'island_0' : 'island_140');
       const m = new THREE.Mesh(v.geo.low, v.mat.low); m.customDepthMaterial = v.depth.low;
       m.position.set(x, 0.05, z); m.scale.setScalar(h / v.realH); m.castShadow = true; m.userData.noAO = true; m.userData.bb = 'low';
+      m.userData.variant = v;
       L.add(m); parts.push(m); billboardMeshes.push(m);
     };
     const tree = (x, z, h = 6) => {
@@ -882,7 +896,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
       o.scale.y = 0.0001; o.visible = false;
       tween({ delay: i * 0.012, dur: 0.5, update: (t) => { o.visible = true; o.scale.y = Math.max(0.0001, o.userData.baseScale.y * ease.outCubic(t)); } });
     });
-    world.userData.mergeAt = clock.elapsedTime + items.length * 0.012 + 0.6;
+    world.userData.mergeAt = clock.getElapsed() + items.length * 0.012 + 0.6;
     scene.add(world);
     return world;
   }
@@ -919,7 +933,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   function removeHouse(plot) {
     const h = plot.house; if (!h) return;
     plot.house = null; plot.style = null; plot.labelY = 1.2;
-    tween({ dur: 0.3, update: (t) => h.scale.set(1, 1 - ease.outCubic(t) * 0.999, 1), done: () => disposeHouse(h) });
+    tween({ dur: 0.3, update: (t) => h.scale.set(1, 1 - ease.outCubic(t) * 0.999, 1), done: () => { disposeHouse(h); markPT(); } });
   }
   function placeHouse(plot, style) {
     if (plot.house && plot.style === style) return;
@@ -927,12 +941,14 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     plot.style = style;
     plot.house = buildHouse(plot, style);
     plot.labelY = 10.5;
+    markPT();
   }
 
   /* ================================================================ tweens & camera */
-  const clock = new THREE.Clock();
+  const clock = new THREE.Timer();
+  clock.connect(document);
   const tweens = [];
-  function tween({ delay = 0, dur, update, done }) { const t = { start: clock.elapsedTime + delay, dur, update, done }; tweens.push(t); return t; }
+  function tween({ delay = 0, dur, update, done }) { const t = { start: clock.getElapsed() + delay, dur, update, done }; tweens.push(t); return t; }
   function runTweens(now) {
     for (let i = tweens.length - 1; i >= 0; i--) {
       const t = tweens[i], k = (now - t.start) / t.dur;
@@ -955,8 +971,8 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   function overview() {
     const a = aspect(), k = a < 1 ? 1.5 / a : 1;
     const target = new THREE.Vector3(siteCenter.x, 0, siteCenter.y + 6);
-    const pos = target.clone().add(new THREE.Vector3(95, 120, 175).multiplyScalar(k));
-    if (a > 1.1) shiftForPanel(pos, target, 26);
+    const pos = target.clone().add(new THREE.Vector3(-120, 92, 165).multiplyScalar(k));
+    if (a > 1.1) shiftForPanel(pos, target, 24);
     return { pos, target };
   }
   function topView() {
@@ -975,7 +991,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   function streetView(plot) {
     const { mid, u, n, depth } = plot.frame;
     const target = new THREE.Vector3(mid.x + n.x * depth * 0.45, 3.2, mid.y + n.y * depth * 0.45);
-    const pos = new THREE.Vector3(mid.x - n.x * 7.5 + u.x * 6, 1.65, mid.y - n.y * 7.5 + u.y * 6);
+    const pos = new THREE.Vector3(mid.x - n.x * 14 + u.x * 9, 1.7, mid.y - n.y * 14 + u.y * 9);
     return { pos, target };
   }
 
@@ -993,6 +1009,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     if (hovered === p) return;
     hovered?.el.classList.remove('is-hover');
     hovered = p; p?.el.classList.add('is-hover');
+    if (!ptRunning) hoverChanged = true;
     renderer.domElement.style.cursor = p ? 'pointer' : '';
   }
   renderer.domElement.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') setHover(pick(e)); });
@@ -1043,10 +1060,12 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     dusk = on; root.classList.toggle('is-dusk', on);
     if (on && !envDusk) {
       const [h, s] = await Promise.all([rgbe.loadAsync(A + 'sky/env_dusk.hdr'), texLoader.loadAsync(A + 'sky/sky_dusk.jpg')]);
+      h.mapping = THREE.EquirectangularReflectionMapping; envDuskHdr = h;
       envDusk = pmrem.fromEquirectangular(h).texture; s.mapping = THREE.EquirectangularReflectionMapping; s.colorSpace = THREE.SRGBColorSpace; skyDusk = s;
     }
     scene.environment = on ? envDusk : envDay;
     scene.background = on ? skyDusk : skyDay;
+    markPT();
     tween({
       dur: 1.2,
       update: (t) => {
@@ -1122,6 +1141,72 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     composer.addPass(gtao);
   }
   composer.addPass(new OutputPass());
+  /* ================================================================ photoreal mode: progressive path tracing */
+  // While the camera moves, the raster view above is shown. When it rests, a GPU path tracer
+  // takes over and refines the same view with real global illumination, soft sky shadows and
+  // reflections, converging to render quality over a few seconds.
+  const badge = root.querySelector('.pt-badge');
+  const ptBtn = root.querySelector('[data-act="pt"]');
+  let pt = null, ptDirty = true, ptBuilding = false, ptRunning = false, ptEnabled = !isMobile, lastMove = -1;
+  ptBtn?.setAttribute('aria-pressed', String(ptEnabled));
+  const ptMats = new Map();
+  const ptCardMaterial = (v) => {
+    if (!ptMats.has(v)) ptMats.set(v, new THREE.MeshStandardMaterial({ map: v.mat.low.map, alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.9, color: '#d0d0d0' }));
+    return ptMats.get(v);
+  };
+  const shown = (o) => { for (let p = o; p; p = p.parent) if (!p.visible && !(p === o && p.userData.bb)) return false; return true; };
+  function buildPTScene() {
+    const s = new THREE.Scene();
+    s.environment = dusk ? envDuskHdr : envDayHdr;
+    s.environmentIntensity = dusk ? 0.6 : 1.0;
+    s.background = scene.background;
+    s.backgroundIntensity = scene.backgroundIntensity;
+    scene.updateMatrixWorld(true);
+    const m4 = new THREE.Matrix4(), rot = new THREE.Matrix4();
+    const add = (geo, mat, matrix) => { const m = new THREE.Mesh(geo, mat); m.matrixAutoUpdate = false; m.matrix.copy(matrix); s.add(m); };
+    const card = (v, base) => { // two crossed photo cards per tree
+      const mat = ptCardMaterial(v), yaw = Math.abs(base.elements[12] * 0.37 + base.elements[14] * 0.71) % Math.PI;
+      for (const a of [0, Math.PI / 2]) add(v.geo.low, mat, base.clone().multiply(rot.makeRotationY(yaw + a)));
+    };
+    scene.traverse((o) => {
+      if (!o.isMesh || !shown(o)) return;
+      if (o.userData.bb) {
+        const v = o.userData.variant;
+        if (!v || (o.isInstancedMesh && o.userData.bb !== 'low')) return;
+        if (o.isInstancedMesh) for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m4); card(v, m4.clone().premultiply(o.matrixWorld)); }
+        else card(v, o.matrixWorld);
+        return;
+      }
+      if (!o.material || o.material.isMeshBasicMaterial || o.material.isShaderMaterial) return;
+      if (o.isInstancedMesh) for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m4); add(o.geometry, o.material, m4.clone().premultiply(o.matrixWorld)); }
+      else add(o.geometry, o.material, o.matrixWorld);
+    });
+    return s;
+  }
+  async function preparePT() {
+    if (ptBuilding) return;
+    ptBuilding = true;
+    badge.textContent = 'Preparing photoreal render…'; badge.hidden = false;
+    await new Promise((r) => setTimeout(r, 40));
+    if (!pt) {
+      pt = new WebGLPathTracer(renderer);
+      pt.tiles.set(2, 2);
+      pt.bounces = 5;
+      pt.filterGlossyFactor = 0.5;
+      pt.minSamples = 2;
+      pt.renderDelay = 0;
+      pt.fadeDuration = 800;
+      pt.textureSize.set(1024, 1024);
+      pt.renderScale = renderer.getPixelRatio() > 1.25 ? 0.75 : 1;
+      pt.rasterizeSceneCallback = () => composer.render();
+    }
+    pt.setScene(buildPTScene(), camera);
+    ptDirty = false; ptBuilding = false; ptRunning = false;
+  }
+  const markPT = () => { ptDirty = true; ptRunning = false; };
+  controls.addEventListener('change', () => { lastMove = clock.getElapsed(); });
+  ptBtn?.addEventListener('click', () => { ptEnabled = !ptEnabled; ptBtn.setAttribute('aria-pressed', String(ptEnabled)); ptRunning = false; badge.hidden = true; });
+
   function resize() {
     const w = wrap.clientWidth, h = wrap.clientHeight;
     renderer.setSize(w, h, false);
@@ -1129,6 +1214,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     composer.setPixelRatio(renderer.getPixelRatio()); composer.setSize(w, h);
     labelRenderer.setSize(w, h);
     camera.aspect = w / Math.max(1, h); camera.updateProjectionMatrix();
+    lastMove = clock.getElapsed(); ptRunning = false;
   }
   new ResizeObserver(resize).observe(wrap);
   resize();
@@ -1141,29 +1227,40 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   let visible = true;
   new IntersectionObserver(([e]) => { visible = e.isIntersecting; }, { rootMargin: '100px' }).observe(root);
   const tmpV = new THREE.Vector3();
+  let hoverChanged = false;
   renderer.setAnimationLoop(() => {
     if (!visible) return;
-    clock.getDelta();
-    const now = clock.elapsedTime;
+    clock.update();
+    const now = clock.getElapsed();
     runTweens(now);
     for (const p of plots) {
       p.hlTarget = p === selected ? 0.22 : p === hovered ? 0.32 : 0;
       p.hl.material.opacity += (p.hlTarget - p.hl.material.opacity) * 0.15;
       p.label.position.y += (p.labelY - p.label.position.y) * 0.12;
-      if (p.house?.userData.mergeAt && now > p.house.userData.mergeAt) { p.house.userData.mergeAt = 0; mergeHouse(p.house); }
+      if (p.house?.userData.mergeAt && now > p.house.userData.mergeAt) { p.house.userData.mergeAt = 0; mergeHouse(p.house); markPT(); }
     }
     // choose the tree impostor baked closest to the current viewing angle
     camera.getWorldDirection(tmpV);
     const high = -tmpV.y > Math.sin(THREE.MathUtils.degToRad(32));
     for (const m of billboardMeshes) {
       if (m.isInstancedMesh) m.visible = (m.userData.bb === 'high') === high;
-      else if (m.userData.variant || m.userData.bb) {
-        const v = m.userData.variant || null;
-        if (v) { const k = high ? 'high' : 'low'; m.geometry = v.geo[k]; m.material = v.mat[k]; m.customDepthMaterial = v.depth[k]; }
-      }
+      else if (m.userData.variant) { const v = m.userData.variant, k = high ? 'high' : 'low'; m.geometry = v.geo[k]; m.material = v.mat[k]; m.customDepthMaterial = v.depth[k]; }
     }
     controls.update();
-    composer.render();
+    const still = !camTween && tweens.length === 0 && now - lastMove > 0.6 && !hoverChanged;
+    hoverChanged = false;
+    if (ptEnabled && still) {
+      if (ptDirty) { composer.render(); preparePT(); }
+      else if (!ptBuilding) {
+        if (!ptRunning) { pt.updateCamera(); ptRunning = true; }
+        if (pt.samples < 1500) pt.renderSample();
+        badge.hidden = false;
+        badge.textContent = pt.samples < 1500 ? `Ray-tracing · ${Math.floor(pt.samples)} samples` : 'Photoreal render complete';
+      }
+    } else {
+      if (ptRunning) { ptRunning = false; badge.hidden = true; }
+      composer.render();
+    }
     labelRenderer.render(scene, camera);
   });
   loading.classList.add('is-done');
