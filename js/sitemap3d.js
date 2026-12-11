@@ -335,6 +335,11 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   envDayHdr.mapping = THREE.EquirectangularReflectionMapping;
   const envDay = pmrem.fromEquirectangular(envDayHdr).texture;
   skyDay.mapping = THREE.EquirectangularReflectionMapping; skyDay.colorSpace = THREE.SRGBColorSpace;
+  // Turn the sky so its sun sits south-south-east (Hosur, low latitude) and lights the faces the
+  // default cameras look at. Raster, path tracer and the shadow-casting sun all share this rotation.
+  const SKY_ROT = new THREE.Euler(0, -0.73, 0);
+  scene.environmentRotation.copy(SKY_ROT);
+  scene.backgroundRotation.copy(SKY_ROT);
   scene.environment = envDay;
   scene.environmentIntensity = 1.0;
   scene.background = skyDay;
@@ -343,8 +348,8 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   scene.fog = new THREE.Fog(fogDay.clone(), 260, 1500);
   let envDusk = null, skyDusk = null, envDuskHdr = null;
 
-  // the sun's position in the HDRI (measured offline): 48° up, towards the south-east
-  const SUN_DIR = new THREE.Vector3(0.553, 0.743, 0.377).normalize();
+  // the sun's position in the HDRI (measured offline: 48° up), turned with the sky
+  const SUN_DIR = new THREE.Vector3(0.553, 0.743, 0.377).normalize().applyEuler(SKY_ROT);
   const sun = new THREE.DirectionalLight('#fff3df', 3.4);
   sun.castShadow = true;
   const SM = isMobile ? 2048 : 4096;
@@ -615,7 +620,9 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   /* ---------------- electric poles & street lights (as seen in the site photos) */
   {
     const poles = [], lamps = [];
+    let nVertical = 0;
     for (let y = 400; y < 1060; y += 110) poles.push(toXZ([268, y]));
+    nVertical = poles.length;
     for (let x = 150; x < 520; x += 110) poles.push(toXZ([x, 357 - 0.054 * (x - 120) - 39]));
     const pg = new THREE.CylinderGeometry(0.1, 0.16, 9, 6).translate(0, 4.5, 0);
     const cg = new THREE.BoxGeometry(1.4, 0.1, 0.1).translate(0, 8.4, 0);
@@ -626,7 +633,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     scene.add(pm, cm);
     // sagging overhead wires
     const wireMat = new THREE.LineBasicMaterial({ color: '#2a2a2a', transparent: true, opacity: 0.7 });
-    const runs = [poles.slice(0, 7), poles.slice(7)];
+    const runs = [poles.slice(0, nVertical), poles.slice(nVertical)];
     runs.forEach((run) => {
       for (const off of [-0.6, 0, 0.6]) {
         const pts = [];
@@ -991,7 +998,7 @@ export async function initSiteMap(root, { onEnquire } = {}) {
   function streetView(plot) {
     const { mid, u, n, depth } = plot.frame;
     const target = new THREE.Vector3(mid.x + n.x * depth * 0.45, 3.2, mid.y + n.y * depth * 0.45);
-    const pos = new THREE.Vector3(mid.x - n.x * 14 + u.x * 9, 1.7, mid.y - n.y * 14 + u.y * 9);
+    const pos = new THREE.Vector3(mid.x - n.x * 7.5 + u.x * 8, 1.7, mid.y - n.y * 7.5 + u.y * 8);
     return { pos, target };
   }
 
@@ -1161,6 +1168,8 @@ export async function initSiteMap(root, { onEnquire } = {}) {
     s.environmentIntensity = dusk ? 0.6 : 1.0;
     s.background = scene.background;
     s.backgroundIntensity = scene.backgroundIntensity;
+    s.environmentRotation.copy(SKY_ROT);
+    s.backgroundRotation.copy(SKY_ROT);
     scene.updateMatrixWorld(true);
     const m4 = new THREE.Matrix4(), rot = new THREE.Matrix4();
     const add = (geo, mat, matrix) => { const m = new THREE.Mesh(geo, mat); m.matrixAutoUpdate = false; m.matrix.copy(matrix); s.add(m); };
